@@ -194,6 +194,15 @@ class CustomSpecAlgo:
     def handle_server_args(self, server_args: ServerArgs) -> None:
         pass
 
+    def supports_adaptive(self) -> bool:
+        """Whether this algorithm's worker runs under adaptive speculative decoding.
+
+        Adaptive spec builds one runtime state per candidate step inside the
+        worker (see ``adaptive_runtime_state.AdaptiveController``), so a
+        registered algorithm opts in by declaring that support here.
+        """
+        return False
+
     def resolve_max_speculative_num_draft_tokens(
         self, server_args: ServerArgs
     ) -> Optional[int]:
@@ -205,7 +214,22 @@ class CustomSpecAlgo:
         """
         from sglang.srt.arg_groups.model_override_base import resolving_view
 
-        return resolving_view(server_args).speculative_num_draft_tokens
+        cfg = resolving_view(server_args)
+        if cfg.speculative_num_draft_tokens is None:
+            return None
+        if not cfg.speculative_adaptive or not self.supports_adaptive():
+            return cfg.speculative_num_draft_tokens
+
+        from sglang.srt.speculative.adaptive_spec_params import (
+            resolve_candidate_steps_from_config,
+        )
+
+        # Same rule as the builtin adaptive algorithms: one runtime state per
+        # candidate step needs `steps + 1` draft-token slots.
+        candidate_steps = resolve_candidate_steps_from_config(
+            cfg_path=cfg.speculative_adaptive_config
+        )
+        return max(candidate_steps) + 1
 
     def create_worker(self, server_args: ServerArgs) -> Type:
 

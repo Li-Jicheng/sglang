@@ -55,14 +55,29 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
 
     cfg = resolving_view(server_args)
 
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+
+    if cfg.speculative_algorithm is None:
+        return "speculative_algorithm is not set"
+    try:
+        algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+    except ValueError:
+        return f"speculative_algorithm={cfg.speculative_algorithm} is not registered"
+
+    if isinstance(algo, CustomSpecAlgo):
+        # A registered algorithm brings its own worker, so only that worker
+        # knows whether it builds the per-step runtime states adaptive needs.
+        if not algo.supports_adaptive():
+            return (
+                f"speculative_algorithm={cfg.speculative_algorithm} "
+                "(a registered algorithm must declare supports_adaptive())"
+            )
+    elif algo.name not in ("EAGLE", "EAGLE3"):
         return (
             f"speculative_algorithm={cfg.speculative_algorithm} "
             "(only EAGLE/EAGLE3 are supported)"
         )
-    platform_worker_cls = SpeculativeAlgorithm.from_string(
-        cfg.speculative_algorithm
-    ).get_platform_worker_cls()
+    platform_worker_cls = algo.get_platform_worker_cls()
     if platform_worker_cls is not None:
         return (
             f"the platform serves {cfg.speculative_algorithm} with "

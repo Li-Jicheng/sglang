@@ -9,9 +9,10 @@ It is designed for workloads whose accept length changes over time, where one st
 
 ## Current support
 
-- Only `--speculative-algorithm EAGLE` or `EAGLE3`
+- `--speculative-algorithm EAGLE` or `EAGLE3`
+- A registered (out-of-tree) speculative algorithm whose spec class returns `True` from `supports_adaptive()` and whose worker implements `AdaptiveSpecWorker` (`build_adaptive_runtime_state` / `apply_runtime_state`)
 - Only `--speculative-eagle-topk 1`
-- If either condition is not met, SGLang falls back to static speculative settings
+- If a condition is not met, SGLang falls back to static speculative settings
 
 ## Why adaptive steps help
 

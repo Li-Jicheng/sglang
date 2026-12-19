@@ -1,16 +1,23 @@
 """Unit tests for the speculative algorithm plugin registry."""
 
 import inspect
+import json
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import MagicMock
 
 import torch
-
-from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.overrides import (
+    max_speculative_num_draft_tokens,
+    resolution_result,
+)
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative.adaptive_spec_params import adaptive_unsupported_reason
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_registry import (
     _REGISTRY,
@@ -251,6 +258,94 @@ class TestConformanceGuard(_RegistryIsolated):
         }
         with self.assertRaisesRegex(TypeError, r"\['create_future_map'\]"):
             _assert_custom_spec_algo_conforms(type("Broken", (), body))
+
+
+class TestAdaptiveOptIn(_RegistryIsolated):
+    """A registered algorithm reaches adaptive speculative decoding only by
+    declaring supports_adaptive(), and then reserves the widest candidate
+    state rather than its startup width."""
+
+    # Two per-BS slots, so the widest state [127] is not the startup width.
+    _CONFIG: ClassVar[dict] = {
+        "1": {"candidate_steps": [127]},
+        "8": {"candidate_steps": [16]},
+    }
+
+    def setUp(self):
+        super().setUp()
+        fd, self._cfg_path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w") as f:
+            json.dump(self._CONFIG, f)
+
+    def tearDown(self):
+        os.unlink(self._cfg_path)
+        super().tearDown()
+
+    @staticmethod
+    def _register(name, spec_class=CustomSpecAlgo):
+        @SpeculativeAlgorithm.register(
+            name, supports_overlap=True, spec_class=spec_class
+        )
+        def _factory(server_args):
+            return MagicMock
+
+    def _args(self, algorithm, *, adaptive=True, num_draft_tokens=17):
+        # `resolving_view` reads plain attributes, so a Namespace stands in for
+        # ServerArgs here.
+        return SimpleNamespace(
+            speculative_algorithm=algorithm,
+            speculative_adaptive=adaptive,
+            speculative_adaptive_config=self._cfg_path,
+            speculative_num_draft_tokens=num_draft_tokens,
+            speculative_eagle_topk=None,
+            enable_multi_layer_eagle=False,
+            enable_two_batch_overlap=False,
+            attn_dp_size=1,
+            dp_size=1,
+            ep_size=1,
+            ep_join_mode=None,
+        )
+
+    def test_a_registered_algorithm_is_refused_by_default(self):
+        self._register("MY_STATIC")
+
+        reason = adaptive_unsupported_reason(self._args("MY_STATIC"))
+
+        self.assertIn("supports_adaptive", reason)
+
+    def test_an_opted_in_registered_algorithm_is_accepted(self):
+        class AdaptiveAlgo(CustomSpecAlgo):
+            def supports_adaptive(self):
+                return True
+
+        self._register("MY_ADAPTIVE", AdaptiveAlgo)
+
+        self.assertIsNone(adaptive_unsupported_reason(self._args("MY_ADAPTIVE")))
+
+    def test_opted_in_algorithm_reserves_the_widest_state(self):
+        class AdaptiveAlgo(CustomSpecAlgo):
+            def supports_adaptive(self):
+                return True
+
+        self._register("MY_ADAPTIVE", AdaptiveAlgo)
+
+        # 17 is the startup width; the 127-step slot needs 128 slots.
+        self.assertEqual(
+            max_speculative_num_draft_tokens(self._args("MY_ADAPTIVE")), 128
+        )
+
+    def test_static_capacity_is_the_startup_width(self):
+        self._register("MY_STATIC")
+
+        self.assertEqual(max_speculative_num_draft_tokens(self._args("MY_STATIC")), 17)
+        self.assertEqual(
+            max_speculative_num_draft_tokens(self._args("MY_STATIC", adaptive=False)),
+            17,
+        )
+
+    def test_builtin_adaptive_width_is_unchanged(self):
+        # The enum's own derivation stays the reference implementation.
+        self.assertEqual(max_speculative_num_draft_tokens(self._args("EAGLE")), 128)
 
 
 class TestPluginAlgoRelay(_RegistryIsolated):
