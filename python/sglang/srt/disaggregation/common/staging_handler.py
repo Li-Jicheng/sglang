@@ -8,6 +8,7 @@ protocol code is at the bottom.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import threading
@@ -899,11 +900,14 @@ def handle_staging_req(
     prefill_attn_tp_size: int,
     room_receivers: dict,
     room_bootstrap: dict,
+    lifecycle_lock=None,
 ):
     """Allocate staging for a chunk on-demand and send STAGING_RSP to prefill.
 
     Deduplicates: multiple prefill TP ranks requesting the same (room, chunk_idx)
     only allocate once.  Sends ALLOC_OVERSIZED on permanent failure.
+    ``lifecycle_lock`` serializes the receiver lookup and allocation with decode
+    room teardown; STAGING_RSP is sent after releasing it.
     """
     from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
 
@@ -921,85 +925,90 @@ def handle_staging_req(
         )
         return
 
-    receiver = room_receivers.get(room)
-    if receiver is None:
-        logger.warning(
-            "STAGING_REQ dropped: no receiver for room=%s chunk=%s session=%s",
-            room,
-            chunk_idx,
-            session_id,
-        )
-        return
-    infos = receiver.chunk_staging_infos
-
-    if chunk_idx < len(infos) and infos[chunk_idx][0] >= 0:
-        _, offset, rnd, end, _ = infos[chunk_idx]
-    elif (
-        chunk_idx < len(infos)
-        and infos[chunk_idx][1] == StagingAllocator.CHUNK_SCATTERED
-    ):
-        # Another prefill writer's request (sent on a separate socket) can land
-        # after this chunk already scattered; a fresh allocation would never be
-        # scattered and would pin the ring until the room times out.
-        return
-    elif (
-        chunk_idx < len(infos)
-        and infos[chunk_idx][1] == StagingAllocator.ALLOC_OVERSIZED
-    ):
-        offset, rnd, end = StagingAllocator.ALLOC_OVERSIZED, 0, -1
-    else:
-        from sglang.srt.disaggregation.common.staging_buffer import (
-            compute_staging_layout,
-            resolve_total_kv_heads,
-        )
-
-        page_size = kv_args.page_size
-        kv_item_lens = kv_args.kv_item_lens
-        num_kv_layers = len(kv_item_lens) // 2
-        decode_bytes_per_token = kv_item_lens[0] // page_size
-        total_kv_heads = resolve_total_kv_heads(kv_args, attn_tp_size)
-        dst_heads_per_rank = max(1, total_kv_heads // max(1, attn_tp_size))
-        bytes_per_head_per_token = decode_bytes_per_token // dst_heads_per_rank
-        dst_tp_rank = kv_args.engine_rank % max(1, attn_tp_size)
-
-        chunk_tokens = chunk_num_pages * page_size
-        _, _, required = compute_staging_layout(
-            prefill_attn_tp_size,
-            attn_tp_size,
-            dst_tp_rank,
-            total_kv_heads,
-            chunk_tokens,
-            bytes_per_head_per_token,
-            num_kv_layers,
-        )
-        result = staging_allocator.assign(required)
-        if result is None:
-            logger.error(
-                "[STAGING_REQ] alloc failed room=%s chunk=%d (need %d bytes, "
-                "buffer total=%d bytes). Increase SGLANG_DISAGG_STAGING_POOL_SIZE_MB.",
+    lifecycle = (
+        lifecycle_lock if lifecycle_lock is not None else contextlib.nullcontext()
+    )
+    with lifecycle:
+        receiver = room_receivers.get(room)
+        if receiver is None:
+            logger.warning(
+                "STAGING_REQ dropped: no receiver for room=%s chunk=%s session=%s",
                 room,
                 chunk_idx,
-                required,
-                staging_allocator.total_size,
+                session_id,
             )
-            offset, rnd, end = StagingAllocator.ALLOC_OVERSIZED, 0, -1
-            while len(infos) <= chunk_idx:
-                infos.append((-1, -1, 0, -1, 0))
-            infos[chunk_idx] = (
-                -1,
-                StagingAllocator.ALLOC_OVERSIZED,
-                0,
-                -1,
-                chunk_num_pages,
-            )
-        else:
-            alloc_id, offset, rnd = result
-            end = offset + required
-            while len(infos) <= chunk_idx:
-                infos.append((-1, -1, 0, -1, 0))
-            infos[chunk_idx] = (alloc_id, offset, rnd, end, chunk_num_pages)
+            return
+        infos = receiver.chunk_staging_infos
 
-    bootstrap_infos = room_bootstrap.get(room)
+        if chunk_idx < len(infos) and infos[chunk_idx][0] >= 0:
+            _, offset, rnd, end, _ = infos[chunk_idx]
+        elif (
+            chunk_idx < len(infos)
+            and infos[chunk_idx][1] == StagingAllocator.CHUNK_SCATTERED
+        ):
+            # Another prefill writer's request (sent on a separate socket) can land
+            # after this chunk already scattered; a fresh allocation would never be
+            # scattered and would pin the ring until the room times out.
+            return
+        elif (
+            chunk_idx < len(infos)
+            and infos[chunk_idx][1] == StagingAllocator.ALLOC_OVERSIZED
+        ):
+            offset, rnd, end = StagingAllocator.ALLOC_OVERSIZED, 0, -1
+        else:
+            from sglang.srt.disaggregation.common.staging_buffer import (
+                compute_staging_layout,
+                resolve_total_kv_heads,
+            )
+
+            page_size = kv_args.page_size
+            kv_item_lens = kv_args.kv_item_lens
+            num_kv_layers = len(kv_item_lens) // 2
+            decode_bytes_per_token = kv_item_lens[0] // page_size
+            total_kv_heads = resolve_total_kv_heads(kv_args, attn_tp_size)
+            dst_heads_per_rank = max(1, total_kv_heads // max(1, attn_tp_size))
+            bytes_per_head_per_token = decode_bytes_per_token // dst_heads_per_rank
+            dst_tp_rank = kv_args.engine_rank % max(1, attn_tp_size)
+
+            chunk_tokens = chunk_num_pages * page_size
+            _, _, required = compute_staging_layout(
+                prefill_attn_tp_size,
+                attn_tp_size,
+                dst_tp_rank,
+                total_kv_heads,
+                chunk_tokens,
+                bytes_per_head_per_token,
+                num_kv_layers,
+            )
+            result = staging_allocator.assign(required)
+            if result is None:
+                logger.error(
+                    "[STAGING_REQ] alloc failed room=%s chunk=%d (need %d bytes, "
+                    "buffer total=%d bytes). Increase SGLANG_DISAGG_STAGING_POOL_SIZE_MB.",
+                    room,
+                    chunk_idx,
+                    required,
+                    staging_allocator.total_size,
+                )
+                offset, rnd, end = StagingAllocator.ALLOC_OVERSIZED, 0, -1
+                while len(infos) <= chunk_idx:
+                    infos.append((-1, -1, 0, -1, 0))
+                infos[chunk_idx] = (
+                    -1,
+                    StagingAllocator.ALLOC_OVERSIZED,
+                    0,
+                    -1,
+                    chunk_num_pages,
+                )
+            else:
+                alloc_id, offset, rnd = result
+                end = offset + required
+                while len(infos) <= chunk_idx:
+                    infos.append((-1, -1, 0, -1, 0))
+                infos[chunk_idx] = (alloc_id, offset, rnd, end, chunk_num_pages)
+
+        bootstrap_infos = room_bootstrap.get(room)
+
     if bootstrap_infos:
         frames = receiver.encode_to_prefill(
             StagingRsp(
@@ -1058,22 +1067,26 @@ class StagingManagerMixin:
         assert handler is not None, (
             "STAGING_REQ received before staging handler initialized"
         )
-        decode_req = handler._room_to_decode_req.get(room)
-        if decode_req is None:
-            logger.warning(
-                "STAGING_REQ received for unregistered room=%s, skipping",
-                room,
-            )
-            return
-        prefill_tp = decode_req.kv_receiver.prefill_info.attn_tp_size
+        with handler._staging_lifecycle:
+            # Read from the stash, not decode_req.kv_receiver: a concurrent
+            # teardown nulls the latter before unregister removes the room.
+            receiver = handler._room_to_receiver.get(room)
+            if receiver is None or room in handler._closing_rooms:
+                logger.warning(
+                    "STAGING_REQ received for unregistered room=%s, skipping",
+                    room,
+                )
+                return
+            prefill_tp = receiver.prefill_info.attn_tp_size
         handle_staging_req(
             req,
             self._staging_ctx.allocator,
             self.kv_args,
             self.attn_tp_size,
             prefill_tp,
-            self._staging_ctx.room_receivers,
+            handler._room_to_receiver,
             self._staging_ctx.room_bootstrap,
+            lifecycle_lock=handler._staging_lifecycle,
         )
 
         receiver = self._staging_ctx.room_receivers.get(room)
